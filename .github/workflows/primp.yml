@@ -132,7 +132,6 @@ jobs:
 
           echo "=== 4. Cek compile cepat tanpa hickory-dns ==="
           cargo check -p primp-python
-          cargo fix --lib -p primp-python
 
           echo "=== 5. Build Wheel (.whl) ==="
           mkdir -p "$HOME/wheelhouse"
