@@ -71,9 +71,9 @@ jobs:
           uname -m
 
           echo "=== 2. Update & Install Toolchain Termux ==="
-          pkg update -y
-          yes | pkg upgrade -y -o Dpkg::Options::="--force-confnew"
-          pkg install -y \
+          apt update -y
+          yes | apt upgrade -y -o Dpkg::Options::="--force-confnew"
+          apt install -y \
             python python-pip rust clang binutils make pkg-config maturin git ca-certificates
 
           python --version
