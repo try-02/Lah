@@ -132,10 +132,17 @@ jobs:
 
           echo "=== 4. Cek compile cepat tanpa hickory-dns ==="
           cargo check -p primp-python
+          cargo fix --lib -p primp-python
 
           echo "=== 5. Build Wheel (.whl) ==="
           mkdir -p "$HOME/wheelhouse"
-          pip wheel --no-deps --no-build-isolation --no-cache-dir -v ./crates/primp-python -w "$HOME/wheelhouse"
+          python -c "import sysconfig; print('Termux sysconfig platform:', sysconfig.get_platform())"
+          maturin build \
+            --release \
+            --skip-auditwheel \
+            -m crates/primp-python/Cargo.toml \
+            -i "$(command -v python)" \
+            -o "$HOME/wheelhouse"
           ls -lh "$HOME/wheelhouse"
 
           echo "=== 6. Audit Binary .so (Wajib Bebas ndk-context & hickory) ==="
