@@ -1,0 +1,159 @@
+name: Build primp (Termux aarch64 - OS gai DNS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      primp_tag:
+        description: "Tag/versi deedy5/primp yang akan di-build"
+        required: true
+        default: "v2.0.1"
+        type: string
+
+jobs:
+  build-primp-aarch64:
+    # Runner ARM64 native (tersedia untuk repo public & private) — jauh lebih cepat dari QEMU.
+    # Jika ingin memakai runner x86_64 + QEMU, ganti menjadi `runs-on: ubuntu-latest`
+    # dan tambahkan step: `docker run --rm --privileged aptman/qus -s -- -p aarch64 arm`
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+
+    steps:
+      - name: Cek ruang disk host
+        run: df -h
+
+      - name: Clone primp & hapus feature hickory-dns (pakai OS gai)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ inputs.primp_tag }}" https://github.com/deedy5/primp.git primp-src
+
+          python3 - <<'PY'
+          import pathlib, re, tomllib
+
+          cargo_toml = pathlib.Path("primp-src/crates/primp-python/Cargo.toml")
+          txt = cargo_toml.read_text(encoding="utf-8")
+          assert "hickory-dns" in txt, "Feature 'hickory-dns' tidak ditemukan di crates/primp-python/Cargo.toml"
+
+          new_txt = re.sub(r'"hickory-dns"\s*,\s*', "", txt)
+          new_txt = re.sub(r',\s*"hickory-dns"', "", new_txt)
+          new_txt = re.sub(r'"hickory-dns"', "", new_txt)
+          tomllib.loads(new_txt)
+          cargo_toml.write_text(new_txt, encoding="utf-8")
+
+          pyproject = pathlib.Path("primp-src/crates/primp-python/pyproject.toml")
+          py_txt = pyproject.read_text(encoding="utf-8")
+          if "hickory-dns" in py_txt:
+              py_new = re.sub(r'"hickory-dns"\s*,\s*', "", py_txt)
+              py_new = re.sub(r',\s*"hickory-dns"', "", py_new)
+              py_new = re.sub(r'"hickory-dns"', "", py_new)
+              tomllib.loads(py_new)
+              pyproject.write_text(py_new, encoding="utf-8")
+          PY
+
+          echo "=== Diff patch Cargo.toml / pyproject.toml ==="
+          git -C primp-src diff
+
+      - name: Siapkan skrip build Termux Docker
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          chmod 777 out
+          chmod -R a+rX primp-src
+
+          cat <<'EOF' > ci-build.sh
+          set -euo pipefail
+
+          export DEBIAN_FRONTEND=noninteractive
+          export ANDROID_API_LEVEL=24
+          export CARGO_TERM_COLOR=always
+
+          echo "=== 1. Info Environment Termux ==="
+          id
+          uname -m
+
+          echo "=== 2. Update & Install Toolchain Termux ==="
+          pkg update -y
+          yes | pkg upgrade -y -o Dpkg::Options::="--force-confnew"
+          pkg install -y \
+            python python-pip rust clang binutils make pkg-config maturin git ca-certificates
+
+          python --version
+          rustc --version
+          cargo --version
+          maturin --version
+
+          echo "=== 3. Salin source ke HOME Termux ==="
+          rm -rf "$HOME/primp-build"
+          cp -r /work/primp-src "$HOME/primp-build"
+          cd "$HOME/primp-build"
+
+          echo "=== 4. Cek compile cepat tanpa hickory-dns ==="
+          if ! cargo check -p primp-python; then
+            echo "=================================================================="
+            echo "COMPILE GAGAL tanpa feature hickory-dns!"
+            echo "Info diagnostik untuk patch Rust lanjutan:"
+            cat crates/primp-python/Cargo.toml || true
+            ls -la crates/primp/src/dns/ || true
+            grep -rn "hickory\|dns\|Dns" crates/primp-python/src/ || true
+            echo "=================================================================="
+            exit 1
+          fi
+
+          echo "=== 5. Build Wheel (.whl) ==="
+          mkdir -p "$HOME/wheelhouse"
+          pip wheel --no-deps --no-build-isolation --no-cache-dir -v ./crates/primp-python -w "$HOME/wheelhouse"
+          ls -lh "$HOME/wheelhouse"
+
+          echo "=== 6. Audit Binary .so (Wajib Bebas ndk-context & hickory) ==="
+          python - <<'PY'
+          import glob, os, zipfile
+
+          whls = glob.glob(os.path.expanduser("~/wheelhouse/primp-*.whl"))
+          assert whls, "File .whl tidak ditemukan!"
+          whl = whls[0]
+          print("Memeriksa wheel:", whl)
+
+          with zipfile.ZipFile(whl) as z:
+              so_files = [n for n in z.namelist() if n.endswith(".so")]
+              assert so_files, "Tidak ada file .so di dalam wheel!"
+              for name in so_files:
+                  data = z.read(name)
+                  assert b"android context was not initialized" not in data, f"MASIH ADA panic ndk-context di {name}!"
+                  assert b"ndk_context" not in data, f"MASIH ADA simbol ndk_context di {name}!"
+                  assert b"hickory_resolver" not in data, f"MASIH ADA hickory_resolver di {name}!"
+                  assert b"hickory-resolver" not in data, f"MASIH ADA crate hickory-resolver di {name}!"
+                  print(f"OK [AMAN]: {name} bebas ndk-context & hickory-resolver (memakai OS gai)")
+          PY
+
+          echo "=== 7. Smoke Test Install di Venv & Request HTTPS ==="
+          python -m venv "$HOME/test-venv"
+          "$HOME/test-venv/bin/pip" install --no-deps "$HOME"/wheelhouse/primp-*.whl
+          "$HOME/test-venv/bin/python" - <<'PY'
+          import primp
+          print("primp version:", getattr(primp, "__version__", "unknown"))
+          client = primp.Client(impersonate="chrome_146", timeout=20.0)
+          resp = client.get("https://example.com")
+          print("HTTPS status:", resp.status_code, "| body len:", len(resp.text))
+          assert resp.status_code == 200
+          PY
+
+          echo "=== 8. Salin .whl hasil build ke /work/out ==="
+          cp -v "$HOME"/wheelhouse/primp-*.whl /work/out/
+          EOF
+
+          chmod +x ci-build.sh
+
+      - name: Build & verifikasi di dalam termux/termux-docker:aarch64
+        run: |
+          docker run --rm --privileged \
+            --ulimit nofile=1048576:1048576 \
+            -v "${PWD}:/work" \
+            termux/termux-docker:aarch64 \
+            bash /work/ci-build.sh
+
+      - name: Upload artifact .whl
+        uses: actions/upload-artifact@v7
+        with:
+          name: primp-${{ inputs.primp_tag }}-termux-aarch64
+          path: out/*.whl
+          if-no-files-found: error
+          retention-days: 30
