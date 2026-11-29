@@ -72,8 +72,10 @@ jobs:
 
           echo "=== 2. Update & Install Toolchain Termux ==="
           apt update -y
-          yes | apt upgrade -y -o Dpkg::Options::="--force-confnew"
-          apt install -y \
+          set +o pipefail
+          yes 2>/dev/null | apt upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confnew"
+          set -o pipefail
+          apt install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confnew" \
             python python-pip rust clang binutils make pkg-config maturin git ca-certificates
 
           python --version
