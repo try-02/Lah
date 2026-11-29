@@ -11,9 +11,6 @@ on:
 
 jobs:
   build-primp-aarch64:
-    # Runner ARM64 native (tersedia untuk repo public & private) — jauh lebih cepat dari QEMU.
-    # Jika ingin memakai runner x86_64 + QEMU, ganti menjadi `runs-on: ubuntu-latest`
-    # dan tambahkan step: `docker run --rm --privileged aptman/qus -s -- -p aarch64 arm`
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
 
@@ -21,14 +18,15 @@ jobs:
       - name: Cek ruang disk host
         run: df -h
 
-      - name: Clone primp & hapus feature hickory-dns (pakai OS gai)
+      - name: Clone primp & patch hickory-dns -> OS gai
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "${{ inputs.primp_tag }}" https://github.com/deedy5/primp.git primp-src
 
           python3 - <<'PY'
-          import pathlib, re, tomllib
+          import pathlib, re, sys, tomllib
 
+          # 1. Hapus feature "hickory-dns" dari crates/primp-python/Cargo.toml & pyproject.toml
           cargo_toml = pathlib.Path("primp-src/crates/primp-python/Cargo.toml")
           txt = cargo_toml.read_text(encoding="utf-8")
           assert "hickory-dns" in txt, "Feature 'hickory-dns' tidak ditemukan di crates/primp-python/Cargo.toml"
@@ -47,9 +45,48 @@ jobs:
               py_new = re.sub(r'"hickory-dns"', "", py_new)
               tomllib.loads(py_new)
               pyproject.write_text(py_new, encoding="utf-8")
+
+          # 2. Patch 3 cabang custom resolver di crates/primp-python/src/client_builder.rs
+          cb_path = pathlib.Path("primp-src/crates/primp-python/src/client_builder.rs")
+          cb_txt = cb_path.read_text(encoding="utf-8")
+
+          try:
+              doh_pat = re.compile(
+                  r'let\s+resolver\s*=\s*primp::dns::doh::DohResolver::new\(&doh_url\)[\s\S]*?(?:return\s+)?Ok\(Arc::new\(resolver\)\)\s*;?'
+              )
+              cb_txt, n_doh = doh_pat.subn(
+                  'return Err(PrimpErrorEnum::Builder("DoH resolver is disabled in Termux build (using OS gai)".into()).into());',
+                  cb_txt,
+                  count=1,
+              )
+              assert n_doh == 1, f"Gagal patch DohResolver (n_doh={n_doh})"
+
+              dot_pat = re.compile(r'Ok\(Arc::new\(primp::dns::dot::DotResolver::new\(host\)\)\)')
+              cb_txt, n_dot = dot_pat.subn(
+                  'Err(PrimpErrorEnum::Builder("DoT resolver is disabled in Termux build (using OS gai)".into()).into())',
+                  cb_txt,
+                  count=1,
+              )
+              assert n_dot == 1, f"Gagal patch DotResolver (n_dot={n_dot})"
+
+              plain_pat = re.compile(r'Ok\(Arc::new\(primp::dns::plain::PlainDnsResolver::new\(host\)\)\)')
+              cb_txt, n_plain = plain_pat.subn(
+                  'Err(PrimpErrorEnum::Builder("Plain custom DNS resolver is disabled in Termux build (using OS gai)".into()).into())',
+                  cb_txt,
+                  count=1,
+              )
+              assert n_plain == 1, f"Gagal patch PlainDnsResolver (n_plain={n_plain})"
+          except AssertionError as e:
+              print("ERROR:", e, file=sys.stderr)
+              lines = cb_txt.splitlines()
+              for idx in range(34, min(75, len(lines))):
+                  print(f"{idx+1}: {lines[idx]}", file=sys.stderr)
+              raise
+
+          cb_path.write_text(cb_txt, encoding="utf-8")
           PY
 
-          echo "=== Diff patch Cargo.toml / pyproject.toml ==="
+          echo "=== Diff patch ==="
           git -C primp-src diff
 
       - name: Siapkan skrip build Termux Docker
@@ -83,22 +120,18 @@ jobs:
           cargo --version
           maturin --version
 
-          echo "=== 3. Salin source ke HOME Termux ==="
+          echo "=== 3. Salin source ke HOME Termux & Cek DNS default primp ==="
           rm -rf "$HOME/primp-build"
           cp -r /work/primp-src "$HOME/primp-build"
           cd "$HOME/primp-build"
 
+          echo "--- crates/primp/src/dns/mod.rs ---"
+          cat crates/primp/src/dns/mod.rs
+          echo "--- GaiResolver di crates/primp/src/ ---"
+          grep -rn "GaiResolver" crates/primp/src/ || true
+
           echo "=== 4. Cek compile cepat tanpa hickory-dns ==="
-          if ! cargo check -p primp-python; then
-            echo "=================================================================="
-            echo "COMPILE GAGAL tanpa feature hickory-dns!"
-            echo "Info diagnostik untuk patch Rust lanjutan:"
-            cat crates/primp-python/Cargo.toml || true
-            ls -la crates/primp/src/dns/ || true
-            grep -rn "hickory\|dns\|Dns" crates/primp-python/src/ || true
-            echo "=================================================================="
-            exit 1
-          fi
+          cargo check -p primp-python
 
           echo "=== 5. Build Wheel (.whl) ==="
           mkdir -p "$HOME/wheelhouse"
@@ -132,10 +165,16 @@ jobs:
           "$HOME/test-venv/bin/python" - <<'PY'
           import primp
           print("primp version:", getattr(primp, "__version__", "unknown"))
-          client = primp.Client(impersonate="chrome_146", timeout=20.0)
-          resp = client.get("https://example.com")
-          print("HTTPS status:", resp.status_code, "| body len:", len(resp.text))
-          assert resp.status_code == 200
+
+          c_default = primp.Client(impersonate="chrome_146", timeout=20.0)
+          r1 = c_default.get("https://example.com")
+          print("Default DNS HTTPS status:", r1.status_code, "| body len:", len(r1.text))
+          assert r1.status_code == 200
+
+          c_sys = primp.Client(impersonate="chrome_146", dns_resolver="system", timeout=20.0)
+          r2 = c_sys.get("https://example.com")
+          print("System (gai) DNS HTTPS status:", r2.status_code)
+          assert r2.status_code == 200
           PY
 
           echo "=== 8. Salin .whl hasil build ke /work/out ==="
